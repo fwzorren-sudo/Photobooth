@@ -66,6 +66,12 @@
     background: var(--ground-1);
     -webkit-user-select: none; user-select: none;
     -webkit-touch-callout: none;
+    /* Safari on an iPad ignores user-scalable=no. Two quick taps on a button
+       -- the shutter, a filter, two crowns in a row -- zoomed the whole page
+       in, and because the booth blocks pinching there was no way back out.
+       `manipulation` keeps scrolling and removes the double-tap zoom. */
+    touch-action: manipulation;
+    overscroll-behavior: none;
   }
 
   #app { position: fixed; inset: 0; }
@@ -146,16 +152,21 @@
   #attract {
     align-items: center; justify-content: center; text-align: center;
     gap: clamp(6px, 1.6vh, 16px); padding: 24px;
+    /* A long name or date on a small screen must never push a card off the
+       bottom where it cannot be reached. */
+    overflow-x: hidden; overflow-y: auto; -webkit-overflow-scrolling: touch;
   }
+  @supports (justify-content: safe center) { #attract { justify-content: safe center; } }
   .celebrant {
     font-family: "Snell Roundhand", "Zapfino", cursive;
     font-weight: 800;
-    font-size: clamp(34px, min(11vh, 13vw), 104px);
-    line-height: 1.05; margin: 0;
+    /* --name-scale shrinks a long name so it stays on a line or two. */
+    font-size: calc(clamp(34px, min(11vh, 13vw), 104px) * var(--name-scale, 1));
+    line-height: 1.05; margin: 0; max-width: 100%; overflow-wrap: anywhere;
     color: var(--ink);
     text-shadow: 0 4px 18px color-mix(in srgb, var(--ground-3) 60%, transparent);
   }
-  .event-date { font-size: clamp(13px, 2.2vh, 22px); letter-spacing: .42em; color: var(--ink-soft); margin: 0; text-transform: uppercase; }
+  .event-date { font-size: clamp(13px, 2.2vh, 22px); letter-spacing: calc(.42em * var(--date-scale, 1)); color: var(--ink-soft); margin: 0; text-transform: uppercase; }
   .ask { font-size: clamp(19px, 3.3vh, 31px); font-weight: 800; margin-top: clamp(2px, 1vh, 10px); }
   .hashtag { font-size: clamp(14px, 2.3vh, 22px); color: color-mix(in srgb, var(--secondary) 78%, var(--ink)); font-weight: 800; }
   .hashtag:empty { display: none; }
@@ -400,7 +411,16 @@
 
   .action-pane { flex: 0 0 clamp(250px, 30vw, 360px); display: flex; flex-direction: column; gap: 12px; min-height: 0; }
   .action-pane h2 { margin: 0; font-size: clamp(22px, 3.6vh, 34px); line-height: 1.1; text-align: center; }
-  .actions { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 12px; }
+  /* The column scrolls if it must, and Retake / Done stay pinned to its foot:
+     on a short screen they used to fall off the bottom, out of reach. The
+     negative margin gives the tiles' shadows room inside the scroll box. */
+  .actions { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 12px;
+             margin: -10px; padding: 10px; overflow-x: hidden; overflow-y: auto;
+             -webkit-overflow-scrolling: touch; scrollbar-width: none; }
+  .actions::-webkit-scrollbar { display: none; }
+  .actions > * { flex: 0 0 auto; }
+  .actions > .spacer { flex: 1 1 auto; }
+  .actions > .tile-row:last-child { position: sticky; bottom: 0; z-index: 1; }
   .spacer { flex: 1 1 auto; min-height: 2px; }
   .tile-row { display: flex; gap: 12px; }
   .mini-row { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; }
@@ -443,7 +463,14 @@
   .editor-tools { flex: 0 0 clamp(260px, 31vw, 370px); display: flex; flex-direction: column; gap: 12px; min-height: 0; }
   .editor-title { margin: 0; font-size: clamp(20px, 3.2vh, 28px); font-weight: 800; line-height: 1.15; }
   .editor-hint { margin: 0; font-size: 13.5px; font-weight: 600; color: var(--ink-soft); line-height: 1.4; }
-  .editor-end { display: flex; gap: 12px; }
+  /* Everything but Cancel and Done scrolls. Those two are how a guest gets
+     out, so they keep their place however little room there is: on a short
+     screen they used to be pushed off the bottom, with no way to leave. */
+  .editor-scroll { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 12px;
+                   overflow-x: hidden; overflow-y: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; }
+  .editor-scroll::-webkit-scrollbar { display: none; }
+  .editor-scroll > * { flex: 0 0 auto; }
+  .editor-end { display: flex; gap: 12px; flex: 0 0 auto; }
   .editor-end .btn { flex: 1 1 0; }
 
   /* Sized by fitBox(): the photo as large as the space allows, with the prop
@@ -459,6 +486,9 @@
     touch-action: none; will-change: transform;
     line-height: 1;
   }
+  /* An invisible margin of grip around every prop: a small one is otherwise
+     too small a target for one finger, never mind the two a pinch needs. */
+  .prop::before { content: ""; position: absolute; left: -22px; top: -22px; right: -22px; bottom: -22px; }
   /* -webkit-user-drag stops iOS lifting the artwork out mid-drag. */
   .prop img { width: 100%; height: 100%; display: block; pointer-events: none;
               -webkit-user-drag: none; user-select: none; }
@@ -477,7 +507,7 @@
     display: grid; grid-template-columns: repeat(auto-fill, minmax(60px, 1fr));
     /* Fixed rows: a tall, thin prop must not stretch its tile. */
     grid-auto-rows: 64px; gap: 8px;
-    overflow-y: auto; min-height: 68px; flex: 0 1 auto; padding: 2px;
+    min-height: 68px; padding: 2px;
     scrollbar-width: none;
   }
   .decor-grid::-webkit-scrollbar { display: none; }
@@ -489,7 +519,13 @@
   .prop-btn:active { transform: scale(.92); }
   /* Artwork tiles get a tinted ground: a silver tiara on white is invisible. */
   .prop-btn.art { background: linear-gradient(#eef2f8, #dae3ee); }
-  .prop-btn img { width: 86%; height: 86%; object-fit: contain;
+  /* Placed by hand rather than by the tile's grid. A tall, thin prop (the
+     sceptre) made the grid row as tall as the artwork, so the picture was
+     centred in a row three times the tile's height: cropped to its tip in
+     one browser and pushed clean out of the tile, leaving it blank, in
+     Safari's engine. */
+  .prop-btn { position: relative; }
+  .prop-btn img { position: absolute; left: 7%; top: 7%; width: 86%; height: 86%; object-fit: contain;
                   filter: drop-shadow(0 1px 2px rgba(0,0,0,.28)); }
   .decor-more { display: flex; gap: 8px; flex-wrap: wrap; }
   .decor-more .mini.busy { opacity: .55; pointer-events: none; }
@@ -628,11 +664,22 @@
     /* Editors: picture on top, tools beneath. */
     .editor { flex-direction: column; }
     .editor-tools { flex: 0 0 auto; max-height: 56vh; }
-    .decor-grid { max-height: 140px; }
     .editor-hint { display: none; }
   }
 
   /* A phone held sideways: the rail has very little height to work with. */
+  @media (orientation: landscape) and (max-height: 520px) {
+    /* Result: the QR goes beside its words, and the pinned Retake / Done get
+       a ground of their own so whatever scrolls under them does not show. */
+    .action-pane h2 { display: none; }
+    .qr-card { flex-direction: row; text-align: left; gap: 12px; }
+    .qr-card .qr svg { width: 92px; }
+    .actions > .tile-row:last-child::before {
+      content: ""; position: absolute; left: -10px; right: -10px; top: -10px; bottom: -10px; z-index: -1;
+      background: linear-gradient(to bottom, transparent, var(--ground-2) 34%);
+    }
+    .actions > .tile-row:last-child .tile { padding-top: 8px; padding-bottom: 8px; }
+  }
   @media (orientation: landscape) and (max-height: 480px) {
     .rail { gap: 6px; }
     .mode-chip small, .rail-btn span:not(.ico), .shoot-label { display: none; }
@@ -736,6 +783,7 @@
       </div>
     </div>
     <div class="editor-tools">
+      <div class="editor-scroll">
       <h2 class="editor-title" data-es="Toca una corona" data-en="Tap a crown"></h2>
       <div class="decor-frames" id="decorFrames"></div>
       <div class="decor-cats" id="decorCats"></div>
@@ -745,7 +793,7 @@
         <button type="button" class="mini hidden" id="decorClear" data-es="Quitar todo" data-en="Clear all"></button>
       </div>
       <p class="editor-hint" data-es="Arrastra para mover. Pellizca para agrandar o girar. Toca dos veces para quitar." data-en="Drag to move. Pinch to resize or turn. Double-tap to remove."></p>
-      <div class="spacer"></div>
+      </div>
       <div class="editor-end">
         <button type="button" class="btn" id="decorCancel" data-es="Cancelar" data-en="Cancel"></button>
         <button type="button" class="btn primary" id="decorDone" data-es="✓ Listo" data-en="✓ Done"></button>

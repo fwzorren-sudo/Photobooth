@@ -118,9 +118,56 @@
     });
   }
 
-  function put(record) { return tx('readwrite', function (store) { return store.put(record); }); }
-  function get(code) { return tx('readonly', function (store) { return store.get(code); }); }
-  function all() { return tx('readonly', function (store) { return store.getAll(); }); }
+  /* Records the database would not take live here instead.
+     That is two cases. No database at all -- a browser that refuses, storage
+     switched off -- and a database that opens but then refuses the write,
+     which is what Safari does with photos in a private tab and what any
+     browser does when the disk is full. Nothing here survives a reload, but
+     the booth must still upload the photo, and must still be able to say
+     that it did. Without this the photo was dropped without a word: never
+     uploaded, and the line under the QR stuck on "uploading" for ever. */
+  var memory = {};
+  var MEMORY_MAX = 40;
+
+  function remember(record) {
+    memory[record.code] = record;
+    var codes = Object.keys(memory);
+    if (codes.length <= MEMORY_MAX) return;
+    // Let go of the oldest, preferring ones that have already been sent.
+    codes.sort(function (a, b) {
+      return (memory[b].uploaded - memory[a].uploaded) || (memory[a].createdAt - memory[b].createdAt);
+    });
+    delete memory[codes[0]];
+  }
+
+  function put(record) {
+    return open().then(function (handle) {
+      if (!handle) { remember(record); return null; }
+      return tx('readwrite', function (store) { return store.put(record); }).then(function (key) {
+        // tx() answers null when the write did not happen.
+        if (key === null || key === undefined) remember(record);
+        else delete memory[record.code];
+        return key;
+      });
+    });
+  }
+  function get(code) {
+    if (memory[code]) return Promise.resolve(memory[code]);
+    return open().then(function (handle) {
+      if (!handle) return null;
+      return tx('readonly', function (store) { return store.get(code); });
+    });
+  }
+  function all() {
+    var held = Object.keys(memory).map(function (code) { return memory[code]; });
+    return open().then(function (handle) {
+      if (!handle) return held;
+      return tx('readonly', function (store) { return store.getAll(); }).then(function (stored) {
+        if (!stored) return held;
+        return stored.filter(function (r) { return !memory[r.code]; }).concat(held);
+      });
+    });
+  }
 
   /* Oldest-first removal of what is already safely uploaded. */
   function purgeUploaded() {
@@ -138,52 +185,117 @@
 
   // ----------------------------------------------------------------- upload
 
-  function send(record) {
-    if (!configured()) return Promise.resolve(false);
-    if (inFlight[record.code]) return Promise.resolve(false);
-    inFlight[record.code] = true;
+  /* How many uploads run at once. After an hour without Wi-Fi there can be
+     sixty keepsakes waiting; sending them all the moment the network returns
+     is how they all time out together on a hall's connection. Two at a time
+     drains the queue steadily and leaves room for the guest at the booth. */
+  var MAX_ACTIVE = 2;
+
+  /* A connection that stalls must not hold its slot, or its photo, for ever. */
+  var UPLOAD_TIMEOUT_MS = 90000;
+
+  var queue = [];        // codes waiting for a slot, next first
+  var active = 0;
+  var again = {};        // saved again while it was being sent: send once more
+
+  function linkForUpload(code) {
+    return config.uploadBase.replace(/\/+$/, '') + '/u/' + code;
+  }
+
+  /* `first` puts it at the head: the guest standing at the booth is waiting
+     for this one, and should not queue behind a backlog. */
+  function enqueue(code, first) {
+    if (inFlight[code]) { again[code] = true; return; }
+    var at = queue.indexOf(code);
+    if (at !== -1) {
+      if (!first) return;
+      queue.splice(at, 1);
+    }
+    if (first) queue.unshift(code); else queue.push(code);
+    pump();
+  }
+
+  function pump() {
+    if (!configured()) { queue.length = 0; return; }
+    while (active < MAX_ACTIVE && queue.length) start(queue.shift());
+  }
+
+  function start(code) {
+    if (inFlight[code]) { again[code] = true; return; }
+    active++;
+    inFlight[code] = true;
+    clearTimeout(timers[code]);
     announce();
+    get(code).then(function (record) {
+      if (!record || record.uploaded || !configured()) return null;
+      return upload(record);
+    }).catch(function () { return null; }).then(function () {
+      active--;
+      delete inFlight[code];
+      if (again[code]) { delete again[code]; queue.unshift(code); }
+      announce();
+      pump();
+    });
+  }
+
+  function upload(record) {
+    var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    var timer = controller ? setTimeout(function () { controller.abort(); }, UPLOAD_TIMEOUT_MS) : null;
+    var sent = record.rev;
+
+    /* What happened is written to the record only if it is still the version
+       that was sent. A photo signed or decorated while its first version was
+       on the wire has a newer record by now; marking THAT uploaded would
+       leave the guest's link pointing at the old picture. */
+    function settle(change) {
+      return get(record.code).then(function (current) {
+        if (!current) return;
+        if (current.rev !== sent) { again[record.code] = true; return; }
+        change(current);
+        return put(current).then(function () { if (!current.uploaded) schedule(current); });
+      });
+    }
 
     return fetch(linkForUpload(record.code), {
       method: 'PUT',
       headers: { 'Content-Type': record.mime, 'X-Booth-Key': config.uploadKey },
-      body: record.blob
+      body: record.blob,
+      signal: controller ? controller.signal : undefined
     }).then(function (response) {
-      delete inFlight[record.code];
+      clearTimeout(timer);
       if (response.ok) {
-        record.uploaded = true;
-        record.lastError = '';
-        return put(record).then(function () { announce(); return true; });
+        return settle(function (current) {
+          current.uploaded = true;
+          current.lastError = '';
+          // Held in memory only: once sent there is no reason to keep the bytes.
+          if (memory[current.code]) current.blob = null;
+        });
       }
       // 4xx other than 429 means retrying changes nothing.
       var permanent = response.status >= 400 && response.status < 500 && response.status !== 429;
-      record.lastError = 'HTTP ' + response.status;
-      record.attempts = permanent ? BACKOFF.length : (record.attempts || 0) + 1;
-      return put(record).then(function () { schedule(record); announce(); return false; });
+      return settle(function (current) {
+        current.lastError = 'HTTP ' + response.status;
+        current.attempts = permanent ? BACKOFF.length : (current.attempts || 0) + 1;
+      });
     }).catch(function (err) {
-      delete inFlight[record.code];
-      record.lastError = (err && err.name) || 'network';
-      record.attempts = (record.attempts || 0) + 1;
-      return put(record).then(function () { schedule(record); announce(); return false; });
+      clearTimeout(timer);
+      return settle(function (current) {
+        current.lastError = (err && err.name) || 'network';
+        current.attempts = (current.attempts || 0) + 1;
+      });
     });
-  }
-
-  function linkForUpload(code) {
-    return config.uploadBase.replace(/\/+$/, '') + '/u/' + code;
   }
 
   function schedule(record) {
     var attempt = record.attempts || 0;
     if (attempt >= BACKOFF.length) return;          // waits for retryAll or online
     clearTimeout(timers[record.code]);
-    timers[record.code] = setTimeout(function () {
-      get(record.code).then(function (fresh) {
-        if (fresh && !fresh.uploaded) send(fresh);
-      });
-    }, BACKOFF[attempt]);
+    timers[record.code] = setTimeout(function () { enqueue(record.code); }, BACKOFF[attempt]);
   }
 
   // -------------------------------------------------------------- public
+
+  var revision = 0;
 
   /**
    * Stores a keepsake and starts its upload. Safe to call again with the same
@@ -199,37 +311,49 @@
       mode: (meta && meta.mode) || '',
       filename: (meta && meta.filename) || '',
       createdAt: Date.now(),
+      rev: Date.now() + '-' + (++revision),
       uploaded: false,
       attempts: 0,
       lastError: ''
     };
     clearTimeout(timers[code]);
-    delete inFlight[code];
     return put(record).then(function () {
       announce();
-      return send(record);
+      enqueue(code, true);
+      return true;
+    });
+  }
+
+  /* Newest first: the people most likely to be standing there with a phone. */
+  function requeueUnsent() {
+    return all().then(function (records) {
+      if (!records) return 0;
+      var waiting = records.filter(function (r) { return !r.uploaded; })
+                           .sort(function (a, b) { return b.createdAt - a.createdAt; });
+      return waiting.reduce(function (chain, r) {
+        return chain.then(function () {
+          clearTimeout(timers[r.code]);
+          if (!r.attempts) return;
+          r.attempts = 0;
+          return put(r);
+        });
+      }, Promise.resolve()).then(function () {
+        waiting.forEach(function (r) { enqueue(r.code); });
+        return waiting.length;
+      });
     });
   }
 
   /** Re-queues everything still unsent, ignoring backoff. */
   function retryAll() {
-    return all().then(function (records) {
-      if (!records) return 0;
-      var waiting = records.filter(function (r) { return !r.uploaded; });
-      waiting.forEach(function (r) { r.attempts = 0; clearTimeout(timers[r.code]); send(r); });
-      return waiting.length;
-    });
+    if (!configured()) return Promise.resolve(0);
+    return requeueUnsent();
   }
 
   /** Picks up where a reload or a crash left off. */
   function resume() {
     if (!configured()) return Promise.resolve(0);
-    return all().then(function (records) {
-      if (!records) return 0;
-      var waiting = records.filter(function (r) { return !r.uploaded; });
-      waiting.forEach(function (r) { r.attempts = 0; send(r); });
-      return waiting.length;
-    });
+    return requeueUnsent();
   }
 
   var counts = { stored: 0, pending: 0, uploaded: 0 };
@@ -253,7 +377,7 @@
   function status() {
     return {
       configured: configured(),
-      persistent: !!db && !dbFailed,
+      persistent: !!db && !dbFailed && !Object.keys(memory).length,
       inFlight: Object.keys(inFlight).length,
       stored: counts.stored,
       pending: counts.pending,

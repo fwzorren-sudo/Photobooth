@@ -63,7 +63,7 @@
 
   /// What this copy of the booth is. Shown in the settings so "is this iPad
   /// on the fixed version?" has an answer. Bump it with CACHE in sw.js.
-  var BUILD = 20;
+  var BUILD = 21;
 
   /**
    * A short diary of what the booth was doing, kept in localStorage so it
@@ -325,6 +325,19 @@
     strokes: []
   };
 
+  /**
+   * Whose turn it is. Bumped whenever the turn changes hands: a new guest,
+   * Retake, Done, the idle reset, the watchdog.
+   *
+   * Several things here finish late -- a photo still being encoded, a strip
+   * being rebuilt after a crown was added, the camera still opening. Each
+   * remembers the turn it was started for and drops its result if the turn
+   * has moved on. Without that, a guest who tapped Done a moment after
+   * signing was sent to the welcome screen and then yanked back to their own
+   * result; tapping Retake after adding a crown published an EMPTY strip.
+   */
+  var turn = 0;
+
   var el = {};
   ['attract', 'capture', 'review', 'video', 'stage', 'frameWrap', 'frame', 'shots', 'overlay',
    'rail', 'exitBtn', 'modeChip', 'shootBtn', 'shootLabel', 'filterBtn', 'filterTray', 'filterRow',
@@ -545,6 +558,11 @@
         setWarning('upload', share.pending
           ? t(share.pending + ' sin subir', share.pending + ' waiting to upload')
           : null);
+        // The browser is refusing to keep photos (a private tab, or a full
+        // disk). They still upload, but a reload would lose any that have not.
+        setWarning('store', share.persistent === false
+          ? t('No se guardan en la tablet', 'Not being kept on this device')
+          : null);
         updateShareStatus();
       });
     }
@@ -591,6 +609,11 @@
     });
     el.attractName.textContent = config.celebrantName || 'Mis Quince';
     el.attractDate.textContent = (config.eventDate || '').toUpperCase();
+    // A name much longer than "Mis Quince" is shrunk rather than left to
+    // wrap down the screen and push the cards off the bottom of a phone.
+    var letters = String(config.celebrantName || '').length;
+    root.style.setProperty('--name-scale', letters > 16 ? Math.max(0.42, 16 / letters).toFixed(3) : '1');
+    root.style.setProperty('--date-scale', String(config.eventDate || '').length > 24 ? '0.35' : '1');
     el.attractTag.textContent = hashtagText();
     document.title = (config.celebrantName || 'Cabina de Fotos') + ' · Photo Booth';
   }
@@ -628,6 +651,76 @@
 
   function hideCameraNotice() { el.cameraNotice.classList.add('hidden'); }
 
+  /// How long the camera gets to answer. On an iPad the first tap of the day
+  /// raises a permission prompt; if nobody answers it the request never
+  /// settles, and the booth used to wait on "starting the camera" for ever.
+  var CAMERA_TIMEOUT_MS = 30000;
+
+  function withTimeout(promise, ms, name) {
+    return new Promise(function (resolve, reject) {
+      var timer = setTimeout(function () {
+        var error = new Error(name);
+        error.name = name;
+        reject(error);
+      }, ms);
+      promise.then(function (value) { clearTimeout(timer); resolve(value); },
+                   function (error) { clearTimeout(timer); reject(error); });
+    });
+  }
+
+  /** getUserMedia with a deadline. A camera that arrives late is let go. */
+  function openCamera(constraints) {
+    var pending = navigator.mediaDevices.getUserMedia(constraints);
+    return withTimeout(pending, CAMERA_TIMEOUT_MS, 'CameraTimeout').catch(function (error) {
+      if (error && error.name === 'CameraTimeout') {
+        pending.then(function (late) {
+          late.getTracks().forEach(function (track) { track.stop(); });
+        }, function () {});
+      }
+      throw error;
+    });
+  }
+
+  /** Is the camera delivering pictures right now? Open is not the same thing. */
+  function cameraLive() {
+    if (!stream) return false;
+    var track = stream.getVideoTracks()[0];
+    return !!track && track.readyState === 'live' && !track.muted;
+  }
+
+  function dropCamera() {
+    cameraReady = false;
+    if (stream) {
+      try { stream.getTracks().forEach(function (track) { track.stop(); }); } catch (e) {}
+    }
+    stream = null;
+  }
+
+  /**
+   * Make sure there is a working camera before a photo is taken with it.
+   *
+   * The system can take the camera away at any time: another app, a call, the
+   * iPad being locked and woken. The preview then freezes or goes black, and
+   * the booth used to go on taking -- and publishing -- black photos.
+   */
+  var reopening = null;
+  function ensureCamera() {
+    if (cameraReady && cameraLive()) return Promise.resolve(true);
+    if (reopening) return reopening;
+    reopening = (async function () {
+      // A track that is only muted is usually an interruption about to end.
+      if (cameraReady && stream) {
+        await sleep(1200);
+        if (cameraLive()) return true;
+      }
+      trail('camera not delivering pictures: reopening it');
+      dropCamera();
+      return startCamera();
+    })();
+    reopening.then(function () { reopening = null; }, function () { reopening = null; });
+    return reopening;
+  }
+
   var SECURE_ORIGIN = window.isSecureContext ||
     location.hostname === 'localhost' || location.hostname === '127.0.0.1';
 
@@ -652,38 +745,50 @@
 
     try {
       try {
-        stream = await navigator.mediaDevices.getUserMedia(
-          Object.assign({}, constraints, { audio: wantAudio }));
+        stream = await openCamera(Object.assign({}, constraints, { audio: wantAudio }));
       } catch (audioError) {
         // A booth that takes photos beats no booth: if the microphone is
         // refused or missing, carry on without the video guestbook.
-        if (!wantAudio) throw audioError;
-        stream = await navigator.mediaDevices.getUserMedia(
-          Object.assign({}, constraints, { audio: false }));
+        if (!wantAudio || (audioError && audioError.name === 'CameraTimeout')) throw audioError;
+        stream = await openCamera(Object.assign({}, constraints, { audio: false }));
       }
 
       videoModeAvailable = stream.getAudioTracks().length > 0;
       el.video.srcObject = stream;
-      await el.video.play();
+      try {
+        await withTimeout(el.video.play(), 8000, 'PlayTimeout');
+      } catch (playError) {
+        // A play() that never settles is not worth losing the camera over:
+        // the frames arrive regardless. A real refusal still counts.
+        if (!playError || playError.name !== 'PlayTimeout') throw playError;
+      }
       cameraReady = true;
       hideCameraNotice();
       setWarning('camera', null);
 
-      // A track can end when another app grabs the camera. The preview just
-      // freezes, so surface it rather than letting guests shoot a still image.
+      // The system can take the camera back. Say so, and if a guest is
+      // standing at the camera screen, get it back without being asked.
+      var opened = stream;
       var track = stream.getVideoTracks()[0];
       if (track) {
         track.addEventListener('ended', function () {
+          if (stream !== opened) return;
           cameraReady = false;
           trail('camera stopped by the system');
           setWarning('camera', t('Cámara detenida', 'Camera stopped'));
+          if (state.phase === 'ready') ensureCamera();
         });
       }
       return true;
     } catch (err) {
       var name = err && err.name;
       trail('camera would not start: ' + describeError(err));
-      if (name === 'NotAllowedError' || name === 'SecurityError') {
+      dropCamera();
+      if (name === 'CameraTimeout') {
+        showCameraNotice(
+          t('La cámara no responde', 'The camera is not answering'),
+          'If the iPad is asking for permission to use the camera, tap Allow and then tap a card again. Otherwise close the booth and open it again.');
+      } else if (name === 'NotAllowedError' || name === 'SecurityError') {
         showCameraNotice(
           t('Permite la cámara', 'Camera access is off'),
           'Allow camera access for this page and tap again. In Safari: aA in the address bar → Website Settings → Camera → Allow. If the booth is embedded in another page, open it in its own tab instead.');
@@ -718,20 +823,37 @@
     }
   }
   document.addEventListener('visibilitychange', function () {
-    if (document.visibilityState === 'visible') requestWakeLock();
+    if (document.visibilityState !== 'visible') return;
+    requestWakeLock();
+    // Coming back from another app is exactly when the camera has been lost.
+    if (state.phase === 'ready' && cameraReady) ensureCamera();
   });
 
   // ---------------------------------------------------------------- rendering
 
-  // Safari gained canvas `filter` in 16.4. Older builds fall back to a
-  // per-pixel path so saved photos still match the preview.
+  /**
+   * Can a canvas apply a CSS filter as it draws? Safari cannot, and the saved
+   * photo has to be filtered pixel by pixel there instead.
+   *
+   * This is tested by DOING it. The check used to assign `ctx.filter` and
+   * read it back -- but in a browser with no such property the assignment
+   * simply creates one, and it reads back perfectly. So the booth believed
+   * Safari could do it, never took the fallback, and on an iPad a guest who
+   * chose black-and-white saw it in the preview and got a colour photo.
+   */
   var supportsCanvasFilter = (function () {
     try {
-      var ctx = document.createElement('canvas').getContext('2d');
-      ctx.filter = 'blur(1px)';
-      return ctx.filter === 'blur(1px)';
+      var canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 2;
+      var ctx = canvas.getContext('2d');
+      ctx.filter = 'invert(1)';
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, 2, 2);
+      // White drawn through invert() is black -- if the filter was applied.
+      return ctx.getImageData(0, 0, 1, 1).data[0] < 128;
     } catch (e) { return false; }
   })();
+  trail('canvas filters: ' + (supportsCanvasFilter ? 'built in' : 'done by hand'));
 
   /**
    * Make `box` the largest rectangle of the given shape that fits `container`.
@@ -777,6 +899,40 @@
   }
 
   /**
+   * Hand a canvas's memory back now, rather than whenever the browser gets
+   * round to it.
+   *
+   * Safari on an iPad caps the total memory all canvases may hold and is slow
+   * to reclaim the ones nobody points at any more. A booth makes about ten
+   * large canvases for every guest and runs all night; left to the garbage
+   * collector, that is how it starts handing out blank photos at eleven
+   * o'clock. Shrinking a canvas to nothing releases its pixels at once.
+   */
+  function freeCanvas(canvas) {
+    if (canvas && canvas.width) { canvas.width = 0; canvas.height = 0; }
+  }
+
+  function freeShot(shot) {
+    if (!shot) return;
+    if (shot.baked && shot.baked !== shot.canvas) freeCanvas(shot.baked);
+    freeCanvas(shot.canvas);
+    shot.baked = null;
+    shot.thumb = null;
+    shot.previewUrl = null;
+  }
+
+  /** Empty the current set of shots and give their memory back. */
+  function dropShots() {
+    state.shots.forEach(freeShot);
+    state.shots = [];
+  }
+
+  function dropComposed() {
+    freeCanvas(state.composed);
+    state.composed = null;
+  }
+
+  /**
    * One finished frame: mirrored and filtered, but *without* props. Props stay
    * data on the shot so each frame of a strip can carry its own, and so a guest
    * can still move them after the shutter has fired.
@@ -787,7 +943,10 @@
     var canvas = document.createElement('canvas');
     canvas.width = w;
     canvas.height = h;
-    var ctx = canvas.getContext('2d', { alpha: false });
+    // Deliberately NOT { alpha: false }. A camera frame is opaque, so a pixel
+    // that is still transparent afterwards means nothing was drawn -- which
+    // is how frameIsEmpty() tells "the camera had no picture" from "a dark one".
+    var ctx = canvas.getContext('2d');
     var crop = cropRect();
 
     ctx.save();
@@ -799,6 +958,58 @@
 
     if (!supportsCanvasFilter) applyFilterFallback(ctx, w, h, state.filter.css);
     return canvas;
+  }
+
+  /**
+   * Did the camera actually put a picture in this frame?
+   *
+   * Now and then it has nothing to hand over at the instant it is asked: the
+   * stream has just been reopened, or the system is between frames. Drawing
+   * from it then draws nothing, without an error, and the booth used to carry
+   * on and publish the result -- a white rectangle in Safari, a black one in
+   * Chrome. An untouched canvas is transparent, a photograph never is.
+   */
+  function frameIsEmpty(canvas) {
+    try {
+      var probe = document.createElement('canvas');
+      probe.width = 8; probe.height = 6;
+      var ctx = probe.getContext('2d');
+      ctx.drawImage(canvas, 0, 0, 8, 6);
+      var data = ctx.getImageData(0, 0, 8, 6).data;
+      for (var i = 3; i < data.length; i += 4) if (data[i] !== 0) return false;
+      return true;
+    } catch (e) {
+      return false;                 // cannot tell: assume the photo is fine
+    }
+  }
+
+  function cameraState() {
+    var track = stream && stream.getVideoTracks()[0];
+    return el.video.videoWidth + 'x' + el.video.videoHeight + ', readyState ' + el.video.readyState +
+           (el.video.paused ? ', paused' : '') + ', track ' + (track ? track.readyState + (track.muted ? '/muted' : '') : 'none');
+  }
+
+  /**
+   * One shot from the camera, and never an empty one. Tries again for about a
+   * second, reopens the camera once, and only then gives up -- with an error
+   * the caller turns into "something went wrong", not a blank keepsake.
+   */
+  async function captureShot(width) {
+    for (var attempt = 1; attempt <= 6; attempt++) {
+      var shot = newShot(width);
+      if (!frameIsEmpty(shot.canvas)) return shot;
+      freeShot(shot);
+      trail('the camera gave an empty picture (try ' + attempt + '): ' + cameraState());
+      if (attempt === 4) {
+        dropCamera();
+        await startCamera();
+        await sleep(400);
+      } else {
+        if (el.video.paused) { try { el.video.play().catch(function () {}); } catch (e) {} }
+        await sleep(220);
+      }
+    }
+    throw new Error('the camera gave no picture');
   }
 
   /**
@@ -833,7 +1044,12 @@
   }
 
   /** Call after editing a shot's props so the next compose redraws it. */
-  function invalidateShot(shot) { if (shot) { shot.baked = null; shot.thumb = null; } }
+  function invalidateShot(shot) {
+    if (!shot) return;
+    if (shot.baked && shot.baked !== shot.canvas) freeCanvas(shot.baked);
+    shot.baked = null;
+    shot.thumb = null;
+  }
 
   /**
    * The thumbnail of a shot, for the strip-progress row and the redo row.
@@ -847,6 +1063,7 @@
     canvas.width = 240; canvas.height = 180;
     canvas.getContext('2d', { alpha: false }).drawImage(frameImage(shot), 0, 0, 240, 180);
     shot.thumb = canvas.toDataURL('image/jpeg', 0.75);
+    freeCanvas(canvas);
     return shot.thumb;
   }
 
@@ -1301,27 +1518,24 @@
     function attach(node, prop) {
       var pointers = new Map();
       var start = null;
+      /// The touch in progress, to tell a tap from a drag when it ends.
+      var press = null;
 
       node.addEventListener('pointerdown', function (event) {
         if (!opts.enabled()) return;
         event.preventDefault();
         event.stopPropagation();
-        node.setPointerCapture(event.pointerId);
+        // The first finger of a new touch arrives with nothing else on the
+        // glass. Anything still on record is a finger whose lift was never
+        // reported; left there it turns every later drag into a pinch
+        // against a ghost, and the prop balloons or shrinks at random.
+        if (event.isPrimary) pointers.clear();
+        try { node.setPointerCapture(event.pointerId); } catch (e) { /* pointer already gone */ }
         pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
         noteActivity();
 
-        if (pointers.size === 1) {
-          // The tap timestamp lives on the prop, not in this closure: the
-          // element is rebuilt whenever the prop list re-renders, which would
-          // otherwise reset the double-tap window on every single tap.
-          var now = Date.now();
-          if (now - (prop.lastTap || 0) < DOUBLE_TAP_MS) {
-            prop.lastTap = 0;
-            remove(prop.id);
-            return;
-          }
-          prop.lastTap = now;
-        }
+        if (pointers.size === 1) press = { at: Date.now(), x: event.clientX, y: event.clientY, tap: true };
+        else if (press) press.tap = false;             // a second finger: a pinch, not a tap
         start = snapshot();
       });
 
@@ -1329,17 +1543,37 @@
         if (!pointers.has(event.pointerId) || !start) return;
         event.preventDefault();
         pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+        if (press && Math.hypot(event.clientX - press.x, event.clientY - press.y) > 12) press.tap = false;
         apply();
       });
 
-      ['pointerup', 'pointercancel'].forEach(function (type) {
+      ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(function (type) {
         node.addEventListener(type, function (event) {
           if (!pointers.has(event.pointerId)) return;
           pointers.delete(event.pointerId);
           start = pointers.size ? snapshot() : null;
           // No re-render here: `apply()` already wrote the new transform, and
           // rebuilding would throw away the element mid-gesture.
-          if (!pointers.size) changed();
+          if (pointers.size) return;
+          changed();
+
+          /* Double-tap removes -- and only a double TAP. This used to count
+             any two touches within 400 ms, so grabbing a crown, nudging it,
+             and grabbing it again to nudge it some more deleted it. A tap is
+             a single finger, down and up quickly, without moving.
+             The timestamp lives on the prop, not in this closure: the element
+             is rebuilt whenever the list re-renders, which would otherwise
+             reset the window on every tap. */
+          var now = Date.now();
+          var tapped = type === 'pointerup' && press && press.tap && now - press.at < 350;
+          press = null;
+          if (!tapped) { prop.lastTap = 0; return; }
+          if (now - (prop.lastTap || 0) < DOUBLE_TAP_MS) {
+            prop.lastTap = 0;
+            remove(prop.id);
+            return;
+          }
+          prop.lastTap = now;
         });
       });
 
@@ -1374,11 +1608,18 @@
         var r = rect();
         var centre = centreOf(list);
 
-        prop.x = clamp(start.prop.x + (centre.x - start.centre.x) / r.width, -0.05, 1.05);
-        prop.y = clamp(start.prop.y + (centre.y - start.centre.y) / r.height, -0.05, 1.05);
+        // The centre stays on the photo, so at least half of the prop is
+        // always there to take hold of. It was allowed a little way off the
+        // edge, and a small prop dragged into a corner went entirely out of
+        // sight and out of reach.
+        prop.x = clamp(start.prop.x + (centre.x - start.centre.x) / r.width, 0, 1);
+        prop.y = clamp(start.prop.y + (centre.y - start.centre.y) / r.height, 0, 1);
 
         if (list.length >= 2 && start.count >= 2 && start.spread > 0) {
-          prop.h = clamp(start.prop.h * (spreadOf(list) / start.spread), 0.08, 0.8);
+          // Not smaller than two fingertips can get hold of again -- a crown
+          // pinched down to a speck could never be pinched back up -- unless
+          // it was already smaller, as one fitted to a face in a group can be.
+          prop.h = clamp(start.prop.h * (spreadOf(list) / start.spread), Math.min(start.prop.h, 0.12), 0.8);
           prop.r = start.prop.r + (angleOf(list) - start.angle);
         }
 
@@ -1558,9 +1799,34 @@
     });
   }
 
+  /**
+   * Nothing is allowed to leave the booth sitting on "working..." for ever.
+   * While the camera is opening or a photo is being taken there is no Back
+   * button and no idle reset, so anything that hangs there -- a recorder that
+   * never reports it stopped, a permission prompt nobody answers -- used to
+   * be the end of the booth until someone reloaded it. This is the way out.
+   */
+  var watchdog = null;
+  function armWatchdog(phase) {
+    clearTimeout(watchdog);
+    watchdog = null;
+    if (phase !== 'starting' && phase !== 'shooting') return;
+    var seconds = phase === 'starting'
+      ? CAMERA_TIMEOUT_MS / 1000 + 15
+      : totalShots() * (config.countdownSeconds + 3) + config.videoSeconds + 30;
+    watchdog = setTimeout(function () {
+      if (state.phase !== phase) return;
+      trail('WATCHDOG: stuck on "' + phase + '" for ' + Math.round(seconds) + ' s, starting over');
+      state.cancelled = true;
+      goAttract();
+      toast(t('Algo salió mal. Intenta otra vez.', 'Something went wrong. Please try again.'));
+    }, seconds * 1000);
+  }
+
   function setPhase(phase) {
     if (state.phase !== phase || phase !== 'attract') trail('screen: ' + phase);
     state.phase = phase;
+    armWatchdog(phase);
     var onCamera = phase !== 'attract' && phase !== 'review';
     el.attract.classList.toggle('hidden', phase !== 'attract');
     el.review.classList.toggle('hidden', phase !== 'review');
@@ -1575,6 +1841,10 @@
 
     // The camera screen only has a size once it is visible.
     if (onCamera) requestAnimationFrame(syncCropRegion);
+    // Some browsers pause a video while it is hidden and leave it paused.
+    if (onCamera && cameraReady && el.video.paused) {
+      try { el.video.play().catch(function () {}); } catch (e) { /* nothing to resume */ }
+    }
 
     if (phase === 'attract') {
       el.overlay.innerHTML = '';
@@ -1618,11 +1888,12 @@
   async function beginSession(mode) {
     if (starting || state.phase !== 'attract') return;
     starting = true;
+    var mine = ++turn;
     try {
       if (MODES[mode] && enabledModes().indexOf(mode) !== -1) state.mode = mode;
       else state.mode = enabledModes()[0];
       state.props = [];
-      state.shots = [];
+      dropShots();
       state.result = null;
       state.shotIndex = 0;
       state.filter = FILTERS[0];
@@ -1637,7 +1908,11 @@
         setPhase('starting');
         showOverlay(overlayCard('Encendiendo la cámara…', 'Starting the camera…'), 'dim');
       }
-      if (!(await startCamera())) { showOverlay(''); setPhase('attract'); return; }
+      var opened = await startCamera();
+      // The turn moved on while the camera was opening (the watchdog, or a
+      // reset): whatever screen is up now is the right one. Leave it alone.
+      if (mine !== turn) return;
+      if (!opened) { showOverlay(''); setPhase('attract'); return; }
 
       // The microphone is only known once the camera has been asked for. If it
       // was refused there is no video message to record: say so, and take the
@@ -1676,18 +1951,28 @@
 
   async function startCapture() {
     if (state.phase !== 'ready') return;
+    var mine = turn;
     state.cancelled = false;
-    state.shots = [];
+    dropShots();
     state.redoIndex = -1;
     updateShotStrip();
     setPhase('shooting');
 
+    // Never photograph a camera that has stopped delivering pictures.
+    if (!(await ensureCamera())) {
+      if (mine !== turn) return;
+      trail('no camera for this photo: back to the start');
+      goAttract();
+      return;
+    }
+    if (mine !== turn) return;
+
     try {
       if (state.mode === 'video') {
-        if (!(await runCountdown(3))) return abortCapture();
+        if (!(await runCountdown(3))) return mine === turn ? abortCapture() : undefined;
         await recordMessage();
       } else if (state.mode === 'boomerang') {
-        if (!(await runCountdown(config.countdownSeconds))) return abortCapture();
+        if (!(await runCountdown(config.countdownSeconds))) return mine === turn ? abortCapture() : undefined;
         shutter();
         await recordBoomerang();
       } else {
@@ -1695,13 +1980,17 @@
         for (var i = 0; i < count; i++) {
           state.shotIndex = i;
           var seconds = i === 0 ? config.countdownSeconds : Math.max(2, config.countdownSeconds - 1);
-          if (!(await runCountdown(seconds))) return abortCapture();
+          if (!(await runCountdown(seconds))) return mine === turn ? abortCapture() : undefined;
+          if (mine !== turn) return;
 
           showOverlay('', 'flash');
           shutter();
-          state.shots.push(newShot(1440));
+          var taken = await captureShot(1440);
+          if (mine !== turn) { freeShot(taken); return; }
+          state.shots.push(taken);
           trail('photo ' + (i + 1) + ' of ' + count + ' taken');
           await sleep(250);
+          if (mine !== turn) return;
           if (state.cancelled) return abortCapture();
           updateShotStrip();
         }
@@ -1709,15 +1998,17 @@
       }
     } catch (err) {
       trail('ERROR while taking: ' + describeError(err));
+      if (mine !== turn) return;
       toast(t('Algo salió mal', 'Something went wrong'));
       setPhase('ready');
       showOverlay('');
     }
   }
 
+  /** Give up on this take and hand the camera screen back, if we still own it. */
   function abortCapture() {
     showOverlay('');
-    setPhase('ready');
+    if (state.phase === 'shooting') setPhase('ready');
   }
 
   function processingOverlay() {
@@ -1736,16 +2027,27 @@
    * keeps its code. A fresh capture or a redone frame starts clean.
    */
   async function composeStills(keep) {
+    var mine = turn;
+    if (!state.shots.length) return;
     trail('building the keepsake');
     processingOverlay();
     await sleep(30); // let the overlay paint before the main thread blocks
+    // The guest may have tapped Done or Retake in the meantime, which empties
+    // the shots. Building from nothing produced a blank strip and published it.
+    if (mine !== turn || !state.shots.length) return;
     if (!keep) state.signature = { mode: 'band', strokes: [] };
     var canvas = state.mode === 'strip' ? composeStrip(state.shots) : composeSingle(state.shots[0]);
+    var previous = state.composed;
     state.composed = canvas;
+    if (previous !== canvas) freeCanvas(previous);
     await publishCanvas(canvas, keep ? (state.result && state.result.code) : undefined);
   }
 
   async function recordBoomerang() {
+    var mine = turn;
+    // Fourteen frames of nothing make a blank GIF: check the camera first.
+    freeShot(await captureShot(160));
+    if (mine !== turn) return;
     var captured = [];
     var width = BOOMERANG.width;
     var height = Math.round(width * 3 / 4);
@@ -1769,6 +2071,7 @@
       drawProps(ctx, width, height, state.props);
       decorateBoomerangFrame(ctx, width, height);
       captured.push(ctx.getImageData(0, 0, width, height));
+      freeCanvas(frame);
       await sleep(BOOMERANG.interval);
     }
 
@@ -1781,13 +2084,20 @@
       return { data: imageData.data, width: width, height: height };
     }), BOOMERANG.delay);
 
-    state.composed = null;
+    if (mine !== turn) return;
+    dropComposed();
     state.signature = { mode: 'band', strokes: [] };
     finishWith(new Blob([bytes], { type: 'image/gif' }), 'image/gif', 'gif');
   }
 
   /// Renders the composed keepsake (plus any signature) to a file.
+  /// Counts encodes. Two can be in flight in the same turn -- sign, then add
+  /// a crown before the first has finished -- and only the newest may land.
+  var publishing = 0;
+
   async function publishCanvas(canvas, reuseCode) {
+    var mine = turn;
+    var latest = ++publishing;
     var output = canvas;
     var signed = state.signature.strokes.length;
     if (signed && state.signature.mode === 'full') {
@@ -1807,6 +2117,11 @@
     var blob = await new Promise(function (resolve) {
       output.toBlob(resolve, 'image/jpeg', 0.92);
     });
+    // toBlob copied the pixels when it was called, so a canvas made only for
+    // this encode can go straight back.
+    if (output !== canvas) freeCanvas(output);
+    if (mine !== turn || latest !== publishing) return;
+    if (!blob) throw new Error('the browser could not encode the photo');
     finishWith(blob, 'image/jpeg', 'jpg', '', reuseCode);
   }
 
@@ -1839,6 +2154,7 @@
   /// directly rather than a filtered canvas: a guestbook message is about the
   /// person talking, and the raw stream is far less to go wrong mid-party.
   async function recordMessage() {
+    var mine = turn;
     var mime = videoMimeType();
     if (!mime || !stream) {
       toast(t('No se puede grabar aquí', 'Recording unavailable'));
@@ -1864,6 +2180,7 @@
     var stopped = new Promise(function (resolve) { recorder.onstop = resolve; });
 
     var finishEarly = false;
+    recorder.onerror = function () { trail('ERROR recorder failed'); finishEarly = true; };
     var tapToFinish = function () { finishEarly = true; };
     el.frame.addEventListener('click', tapToFinish);
 
@@ -1890,8 +2207,11 @@
     el.frame.removeEventListener('click', tapToFinish);
 
     try { recorder.stop(); } catch (e) { /* already stopped */ }
-    await stopped;
+    // Normally instant. A recorder that never says it stopped must not be
+    // able to hold the booth: take whatever it has delivered and move on.
+    await Promise.race([stopped, sleep(4000)]);
 
+    if (mine !== turn) return;
     if (state.cancelled) return abortCapture();
 
     processingOverlay();
@@ -1904,10 +2224,11 @@
       return abortCapture();
     }
 
-    state.composed = null;
+    dropComposed();
     state.signature = { mode: 'band', strokes: [] };
-    finishWith(blob, container, container.indexOf('mp4') >= 0 ? 'mp4' : 'webm',
-               poster.toDataURL('image/jpeg', 0.7));
+    var posterUrl = poster.toDataURL('image/jpeg', 0.7);
+    freeCanvas(poster);
+    finishWith(blob, container, container.indexOf('mp4') >= 0 ? 'mp4' : 'webm', posterUrl);
   }
 
   function finishWith(blob, mime, extension, posterUrl, reuseCode) {
@@ -1962,7 +2283,10 @@
   // ---------------------------------------------------------------- signing
 
   var INKS = ['#0E3549', '#D3A238', '#FFFFFF', '#C2185B'];
-  var signState = { mode: 'band', strokes: [], ink: INKS[0], drawing: null };
+  /// `pen` is the one pointer that is writing, or null. It is cleared whenever
+  /// the sheet opens or closes, so a stroke cut short -- by the idle reset,
+  /// say -- can never leave the next guest unable to write.
+  var signState = { mode: 'band', strokes: [], ink: INKS[0], drawing: null, pen: null };
 
   /**
    * The signature band appended under the photos. A guest signing the whole
@@ -1981,6 +2305,8 @@
     signState.mode = state.signature.mode || 'band';
     signState.strokes = state.signature.strokes.map(cloneStroke);
     signState.ink = INKS[0];
+    signState.drawing = null;
+    signState.pen = null;
 
     // Backdrop is the UNSIGNED keepsake; existing ink is redrawn on the
     // overlay, so reopening the sheet never double-draws a stroke.
@@ -2007,6 +2333,7 @@
     signState.mode = mode;
     signState.strokes = [];
     signState.drawing = null;
+    signState.pen = null;
     applySignMode();
     noteActivity();
   }
@@ -2045,8 +2372,17 @@
   }
 
   function closeSignSheet() {
+    var wasOpen = !el.signModal.classList.contains('hidden');
     el.signModal.classList.add('hidden');
     signState.drawing = null;
+    signState.pen = null;
+    if (wasOpen) {
+      // The backdrop is a full-size copy of the keepsake and the pen layer
+      // is as big as the screen at double density. Neither is needed closed.
+      el.signImg.onload = null;
+      el.signImg.removeAttribute('src');
+      freeCanvas(el.signCanvas);
+    }
     noteActivity();
   }
 
@@ -2102,9 +2438,14 @@
   }
 
   function bindSigning() {
+    // One finger writes. A second touch -- the heel of the hand resting on the
+    // glass, which is how most people write -- is ignored; it used to add its
+    // points to the same stroke, so the line zig-zagged between palm and finger.
     el.signCanvas.addEventListener('pointerdown', function (event) {
       event.preventDefault();
-      el.signCanvas.setPointerCapture(event.pointerId);
+      if (signState.pen !== null) return;
+      signState.pen = event.pointerId;
+      try { el.signCanvas.setPointerCapture(event.pointerId); } catch (e) { /* pointer already gone */ }
       signState.drawing = { color: signState.ink, width: 0.007, points: [signPoint(event)] };
       signState.strokes.push(signState.drawing);
       updateSignHint();
@@ -2112,16 +2453,19 @@
     });
 
     el.signCanvas.addEventListener('pointermove', function (event) {
-      if (!signState.drawing) return;
+      if (!signState.drawing || event.pointerId !== signState.pen) return;
       event.preventDefault();
       signState.drawing.points.push(signPoint(event));
       redrawSign();
     });
 
     ['pointerup', 'pointercancel', 'pointerleave'].forEach(function (type) {
-      el.signCanvas.addEventListener(type, function () { signState.drawing = null; });
+      el.signCanvas.addEventListener(type, function (event) {
+        if (event.pointerId !== signState.pen) return;
+        signState.pen = null;
+        signState.drawing = null;
+      });
     });
-
     el.signModeBand.addEventListener('click', function () { setSignMode('band'); });
     el.signModeFull.addEventListener('click', function () { setSignMode('full'); });
     el.signUp.addEventListener('click', function () { scrollSign(-1); });
@@ -2144,8 +2488,12 @@
       closeSignSheet();
       // Reuse the code so a guest who already scanned the QR gets the
       // signed version rather than the one from before they signed.
-      if (state.composed) {
+      if (!state.composed) return;
+      try {
         await publishCanvas(state.composed, state.result && state.result.code);
+      } catch (err) {
+        trail('ERROR while adding the signature: ' + describeError(err));
+        toast(t('No se pudo guardar la firma', 'The signature could not be saved'));
       }
     });
 
@@ -2307,9 +2655,11 @@
   }
 
   function closeDecorSheet() {
+    var wasOpen = !el.decorModal.classList.contains('hidden');
     el.decorModal.classList.add('hidden');
     el.decorProps.innerHTML = '';
     decorBackup = null;
+    if (wasOpen) el.decorImg.removeAttribute('src');
   }
 
   /** Size the photo to the space it has, then lay the props over it. */
@@ -2400,7 +2750,12 @@
       closeDecorSheet();
       // Keep the signature and the guest link: only the pixels inside the
       // frames changed, so anyone who already scanned gets the decorated one.
-      await composeStills(true);
+      try {
+        await composeStills(true);
+      } catch (err) {
+        trail('ERROR while adding props: ' + describeError(err));
+        toast(t('No se pudieron guardar los adornos', 'The props could not be saved'));
+      }
     });
     window.addEventListener('resize', layoutDecor);
   }
@@ -2435,12 +2790,23 @@
   }
 
   async function redoShot(index) {
-    if (state.phase !== 'review' || !cameraReady) return;
+    if (state.phase !== 'review' || !state.shots[index]) return;
+    var mine = turn;
 
     state.cancelled = false;
     state.redoIndex = index;
     state.shotIndex = index;
     setPhase('shooting');
+
+    if (!(await ensureCamera())) {
+      if (mine !== turn) return;
+      state.redoIndex = -1;
+      showOverlay('');
+      setPhase('review');
+      toast(t('La cámara no está lista', 'The camera is not ready'));
+      return;
+    }
+    if (mine !== turn) return;
 
     try {
       if (!(await runCountdown(Math.max(2, config.countdownSeconds - 1)))) {
@@ -2452,13 +2818,19 @@
 
       showOverlay('', 'flash');
       shutter();
-      state.shots[index] = newShot(1440);
+      var retaken = await captureShot(1440);
+      if (mine !== turn) { freeShot(retaken); return; }
+      var replaced = state.shots[index];
+      state.shots[index] = retaken;
+      freeShot(replaced);
       await sleep(250);
+      if (mine !== turn) return;
       state.redoIndex = -1;
 
       await composeStills();
     } catch (err) {
       trail('ERROR while retaking: ' + describeError(err));
+      if (mine !== turn) return;
       state.redoIndex = -1;
       toast(t('Algo salió mal', 'Something went wrong'));
       showOverlay('');
@@ -2640,10 +3012,19 @@
     // 4. Again, or done.
     var end = actionRow('tile-row');
     end.appendChild(tile('🔄', t('Repetir', 'Retake'), function () {
-      state.shots = [];
+      trail('tapped Retake');
+      turn++;
+      dropShots();
+      dropComposed();
       state.shotIndex = 0;
+      state.redoIndex = -1;
+      closeDecorSheet();
+      closeSignSheet();
       updateShotStrip();
+      showOverlay('');
       setPhase('ready');
+      // The camera may have been lost while they admired the last one.
+      ensureCamera();
     }, 'ghost'));
     end.appendChild(tile('✅', t('¡Listo!', 'Done!'), function () {
       trail('tapped Done');
@@ -2658,7 +3039,25 @@
     return '¡Gracias por celebrar con nosotros! From the photo booth at ' + name + (tag ? ' ' + tag : '');
   }
 
+  /**
+   * If the page has ended up zoomed in anyway, put it back between guests.
+   * Rewriting the viewport tag makes the browser lay the page out afresh at
+   * its natural scale. Recorded, so the diary shows whether it ever happens.
+   */
+  function resetZoom() {
+    var view = window.visualViewport;
+    if (!view || !(view.scale > 1.02)) return;
+    trail('the page was zoomed in (' + view.scale.toFixed(2) + 'x): resetting it');
+    var meta = document.querySelector('meta[name="viewport"]');
+    if (!meta) return;
+    var content = meta.getAttribute('content');
+    meta.setAttribute('content', content + ', minimum-scale=1');
+    setTimeout(function () { meta.setAttribute('content', content); }, 400);
+  }
+
   function goAttract() {
+    turn++;
+    resetZoom();
     // Hand the finished keepsake to the slideshow rather than revoking it;
     // intermediate versions were already revoked by finishWith().
     if (state.result && state.result.url) {
@@ -2670,12 +3069,12 @@
       }
       state.result = null;
     }
-    state.composed = null;
+    dropComposed();
     state.signature = { mode: 'band', strokes: [] };
     state.cancelled = true;
     state.redoIndex = -1;
     state.props = [];
-    state.shots = [];
+    dropShots();
     state.shotIndex = 0;
     state.filter = FILTERS[0];
     el.video.style.filter = 'none';
@@ -3034,6 +3433,57 @@
     document.addEventListener('gesturestart', function (event) { event.preventDefault(); });
   }
 
+  /**
+   * Get the face finder ready while nobody is waiting (see BoothFaces.warm).
+   * If the last visit ended, not closed, in the middle of doing exactly this,
+   * the page very likely died of it: leave the finder off this time, so the
+   * booth comes up and takes photos, and crowns are placed by hand.
+   */
+  function warmFaces() {
+    if (!window.BoothFaces || !window.BoothFaces.warm) return;
+    if (/face finder: warming up/.test(lastEndedBadly)) {
+      trail('face finder: left off, the last visit ended while warming it up');
+      window.BoothFaces.disable();
+      return;
+    }
+    var attempt = function () {
+      // Only between guests: it holds the screen for a moment.
+      if (state.phase !== 'attract') { setTimeout(attempt, 5000); return; }
+      trail('face finder: warming up');
+      var began = Date.now();
+      window.BoothFaces.warm().then(function (ready) {
+        trail('face finder: ' + (ready ? 'ready after ' + (Date.now() - began) + ' ms' : 'not available on this device'));
+      });
+    };
+    setTimeout(attempt, 2500);
+  }
+
+  /**
+   * Tonight's photos, back on the welcome screen after a reload.
+   *
+   * The row used to be filled only from memory, so reloading the page -- or
+   * the browser doing it -- emptied it, and it looked as though every photo
+   * taken so far had gone. They had not: they are in the device's store.
+   * Only recent ones come back, so last week's test shots stay out of the party.
+   */
+  var GALLERY_HOURS = 18;
+  function restoreGallery() {
+    if (!window.BoothShare || !window.BoothShare.list) return;
+    window.BoothShare.list().then(function (records) {
+      if (!records || !records.length || gallery.length) return;
+      var since = Date.now() - GALLERY_HOURS * 3600 * 1000;
+      records
+        .filter(function (r) { return r && r.blob && /^image\//.test(r.mime || '') && r.createdAt >= since; })
+        .sort(function (a, b) { return a.createdAt - b.createdAt; })
+        .slice(-GALLERY_MAX)
+        .forEach(function (r) {
+          try { rememberKeepsake(URL.createObjectURL(r.blob)); } catch (e) { /* not a usable blob */ }
+        });
+      if (gallery.length) trail('brought back ' + gallery.length + ' photo(s) for the welcome screen');
+      if (state.phase === 'attract') startGalleryRotation();
+    }).catch(function () {});
+  }
+
   /** Point the handoff at whatever the settings currently say. */
   function initShare() {
     if (!window.BoothShare) return;
@@ -3055,6 +3505,8 @@
   watchHealth();
   loadPropArt();
   setPhase('attract');
+  restoreGallery();
+  warmFaces();
 
   if ('serviceWorker' in navigator && location.protocol === 'https:') {
     navigator.serviceWorker.register('sw.js').catch(function () {});

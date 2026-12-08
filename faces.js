@@ -30,6 +30,9 @@
   ];
   var MODEL_URL = 'vendor/tfjs/model/model.json';
 
+  /** Longest side, in pixels, of the copy the detector is shown. */
+  var DETECT_SIDE = 320;
+
   /** Below this the "face" is usually a bit of the backdrop. */
   var MIN_CONFIDENCE = 0.75;
 
@@ -89,18 +92,40 @@
     var net = await load();
     if (!net) return [];
 
+    // The detector looks at a 128-pixel square whatever it is given, so the
+    // full 1440-pixel photo buys nothing: it only has to be uploaded to the
+    // GPU, or worse walked through in JavaScript, and that froze the screen
+    // for as long as it took. A small copy finds the same faces at once.
+    var width = source.width || source.videoWidth || 0;
+    var height = source.height || source.videoHeight || 0;
+    if (!width || !height) return [];
+    var shrink = Math.min(1, DETECT_SIDE / Math.max(width, height));
+    var input = source;
+    if (shrink < 1) {
+      input = document.createElement('canvas');
+      input.width = Math.max(1, Math.round(width * shrink));
+      input.height = Math.max(1, Math.round(height * shrink));
+      input.getContext('2d').drawImage(source, 0, 0, input.width, input.height);
+    }
+    // Back to the coordinates of the image we were asked about.
+    var kx = width / input.width, ky = height / input.height;
+    function up(pair) { return pair ? [pair[0] * kx, pair[1] * ky] : pair; }
+
     var raw;
     try {
-      raw = await net.estimateFaces(source, false);
+      raw = await net.estimateFaces(input, false);
     } catch (err) {
       return [];
+    } finally {
+      if (input !== source) { input.width = 0; input.height = 0; }
     }
 
     var faces = [];
     (raw || []).forEach(function (item) {
-      var topLeft = toArray(item.topLeft);
-      var bottomRight = toArray(item.bottomRight);
+      var topLeft = up(toArray(item.topLeft));
+      var bottomRight = up(toArray(item.bottomRight));
       var marks = toArray(item.landmarks);
+      if (marks) marks = marks.map(up);
       var probability = toArray(item.probability);
       var score = Array.isArray(probability) ? probability[0] : probability;
       if (!topLeft || !bottomRight || !marks || marks.length < 6) return;
@@ -209,9 +234,39 @@
     };
   }
 
+  /**
+   * Do the slow part before a guest is waiting on it.
+   *
+   * The first detection is nothing like the rest: the runtime has to start,
+   * compile its shaders and push the model through once, and for that time
+   * the screen does not respond. That used to happen at the worst moment --
+   * a guest had just tapped "crowns" and the booth stopped answering. Run
+   * once on a blank picture while the welcome screen is idle, it is paid for
+   * before anybody is standing there. Resolves true when the finder is ready.
+   */
+  async function warm() {
+    var net = await load();
+    if (!net) return false;
+    try {
+      var blank = document.createElement('canvas');
+      blank.width = 160; blank.height = 120;
+      blank.getContext('2d').fillRect(0, 0, 160, 120);
+      await net.estimateFaces(blank, false);
+      blank.width = 0; blank.height = 0;
+      return true;
+    } catch (err) {
+      return false;
+    }
+  }
+
+  /** Give up on finding faces for this visit; props are then placed by hand. */
+  function disable() { loadFailed = true; model = null; }
+
   window.BoothFaces = {
     detect: detect,
     load: load,
+    warm: warm,
+    disable: disable,
     place: place,
     knownAnchor: knownAnchor,
     anchors: ANCHORS,
