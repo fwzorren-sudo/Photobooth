@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Photo Booth">
+<meta name="theme-color" content="#0f0f11">
+<meta name="robots" content="noindex">
+<title>Photo Booth</title>
+<link rel="apple-touch-icon" href="icon-180.png?v=1">
+<link rel="icon" href="icon-180.png?v=1">
+<link rel="stylesheet" href="app.css?v=1">
+</head>
+<body>
+
+<!-- Welcome -->
+<main id="welcome" class="screen">
+  <div class="welcome-inner">
+    <header class="masthead">
+      <p id="overline" class="overline">Photo Booth</p>
+      <h1 id="title" class="title">Photo Booth</h1>
+      <div class="rule" aria-hidden="true"></div>
+      <p id="dateLine" class="date"></p>
+    </header>
+
+    <div class="choices">
+      <button id="choosePhoto" class="choice" type="button" data-mode="single">
+        <svg viewBox="0 0 48 48" aria-hidden="true"><rect x="6" y="9" width="36" height="30" rx="2"/><circle cx="24" cy="24" r="8"/></svg>
+        <span class="choice-title">Photo</span>
+        <span class="choice-sub">One picture</span>
+      </button>
+      <button id="chooseStrip" class="choice" type="button" data-mode="strip">
+        <svg viewBox="0 0 48 48" aria-hidden="true"><rect x="7" y="7" width="15" height="15" rx="1.5"/><rect x="26" y="7" width="15" height="15" rx="1.5"/><rect x="7" y="26" width="15" height="15" rx="1.5"/><rect x="26" y="26" width="15" height="15" rx="1.5"/></svg>
+        <span class="choice-title">Photo strip</span>
+        <span class="choice-sub">Four pictures</span>
+      </button>
+    </div>
+
+    <p class="prompt">Touch to begin</p>
+  </div>
+
+  <button id="gear" class="gear" type="button" aria-label="Settings">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v2.6M12 18.6v2.6M2.8 12h2.6M18.6 12h2.6M5.5 5.5l1.8 1.8M16.7 16.7l1.8 1.8M18.5 5.5l-1.8 1.8M7.3 16.7l-1.8 1.8"/></svg>
+  </button>
+  <p id="build" class="build"></p>
+</main>
+
+<!-- Camera -->
+<section id="camera" class="screen hidden">
+  <div class="cam-top">
+    <button id="camBack" class="text-btn" type="button">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 5.5L8 12l6.5 6.5"/></svg><span>Back</span>
+    </button>
+    <div class="cam-centre" aria-live="polite">
+      <div id="count" class="count hidden"></div>
+      <div id="lensHint" class="lens-hint">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 14.5l6-6 6 6"/></svg><span>Look at the lens</span>
+      </div>
+    </div>
+    <div id="shotCount" class="shot-count"></div>
+  </div>
+
+  <div id="stage" class="cam-stage">
+    <div id="frame" class="frame">
+      <video id="video" playsinline muted autoplay></video>
+      <div id="flash" class="flash"></div>
+    </div>
+    <div id="camNotice" class="notice hidden">
+      <p id="camNoticeTitle" class="notice-title"></p>
+      <p id="camNoticeText" class="notice-text"></p>
+      <button id="camRetry" class="btn" type="button">Try again</button>
+    </div>
+  </div>
+
+  <div class="cam-bottom">
+    <p id="camCaption" class="cam-caption"></p>
+    <button id="shutter" class="shutter" type="button" aria-label="Take photo" disabled><span></span></button>
+  </div>
+</section>
+
+<!-- Result -->
+<section id="result" class="screen hidden">
+  <div class="result-photo"><img id="resultImg" alt="Your photo"></div>
+  <div class="result-panel">
+    <div class="share">
+      <div id="qr" class="qr"></div>
+      <div class="share-text">
+        <p class="share-title">Scan to keep your photo</p>
+        <p id="shareStatus" class="status sending">Uploading&hellip;</p>
+      </div>
+    </div>
+    <div class="actions">
+      <button id="crownBtn" class="btn" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17.5h16M4.5 17.5L3 8l5 4 4-6 4 6 5-4-1.500 9.500"/></svg><span>Add a crown</span>
+      </button>
+      <button id="retakeBtn" class="btn" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12a7 7 0 1 0 2.300-5.200M5 4.500v3.800h3.800"/></svg><span>Retake</span>
+      </button>
+      <button id="doneBtn" class="btn primary" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.500l4.500 4.500L19 7.500"/></svg><span>Done</span>
+      </button>
+    </div>
+  </div>
+</section>
+
+<!-- Crown editor -->
+<section id="editor" class="screen hidden">
+  <div class="ed-top">
+    <h2 class="ed-title">Add a crown</h2>
+    <button id="edDone" class="btn primary small" type="button">Done</button>
+  </div>
+  <div id="edStage" class="ed-stage">
+    <div id="edFrame" class="frame ed-frame"><div id="edProps" class="props"></div></div>
+  </div>
+  <div class="ed-controls">
+    <p class="ed-hint">Tap a crown. Drag to move, pinch to resize, double-tap to remove.</p>
+    <div id="palette" class="palette"></div>
+    <div id="edFrames" class="ed-frames hidden"></div>
+    <div class="ed-row">
+      <button id="edAll" class="btn small hidden" type="button">Put on every photo</button>
+      <button id="edClear" class="btn small" type="button">Remove crowns</button>
+    </div>
+  </div>
+</section>
+
+<!-- Working overlay -->
+<div id="working" class="overlay hidden"><div class="spinner" aria-hidden="true"></div><p id="workingText">Preparing your photo&hellip;</p></div>
+
+<!-- PIN -->
+<div id="pin" class="overlay hidden">
+  <div class="sheet pin-sheet">
+    <p class="sheet-title">Settings</p>
+    <div id="pinDots" class="pin-dots"><i></i><i></i><i></i><i></i></div>
+    <div id="pinPad" class="pin-pad"></div>
+    <button id="pinCancel" class="text-btn centre" type="button">Cancel</button>
+  </div>
+</div>
+
+<!-- Settings -->
+<div id="settings" class="overlay hidden">
+  <form id="settingsForm" class="sheet settings-sheet" autocomplete="off">
+    <p class="sheet-title">Settings</p>
+    <label>Name<input id="setName" type="text" maxlength="60" autocomplete="off" autocapitalize="words" spellcheck="false" placeholder="Photo Booth"></label>
+    <label>Date<input id="setDate" type="text" maxlength="30" autocomplete="off" spellcheck="false" placeholder="12/31/2026"></label>
+    <label>Worker URL<input id="setWorker" type="url" maxlength="200" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="https://"></label>
+    <label>Booth key<input id="setKey" type="password" maxlength="200" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+    <p id="setInfo" class="set-info"></p>
+    <div class="sheet-actions">
+      <button id="setCancel" class="btn small" type="button">Cancel</button>
+      <button id="setSave" class="btn primary small" type="submit">Save</button>
+    </div>
+  </form>
+</div>
+
+<div id="toast" class="toast hidden" role="status"></div>
+
+<script src="qrcode.js?v=1"></script>
+<script src="share.js?v=1"></script>
+<script src="faces.js?v=1"></script>
+<script src="app.js?v=1"></script>
+</body>
+</html>

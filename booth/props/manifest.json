@@ -1,0 +1,6 @@
+[
+  { "src": "crown-gold-rose.webp",    "label": "Rose gold crown", "anchor": { "at": "crown", "seat": 0.908, "width": 2.30 } },
+  { "src": "crown-gold-fuchsia.webp", "label": "Fuchsia crown",   "anchor": { "at": "crown", "seat": 0.868, "width": 2.30 } },
+  { "src": "tiara-silver-wide.webp",  "label": "Diamond tiara",   "anchor": { "at": "crown", "seat": 0.881, "width": 2.30 } },
+  { "src": "tiara-silver-arch.webp",  "label": "Royal tiara",     "anchor": { "at": "crown", "seat": 0.841, "width": 2.30 } }
+]
