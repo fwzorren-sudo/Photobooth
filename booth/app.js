@@ -17,7 +17,7 @@
 (function () {
   'use strict';
 
-  var BUILD = 1;
+  var BUILD = 2;
   var PIN = '1515';
   var CONFIG_KEY = 'booth2.config.v1';
   var STRIP_SHOTS = 4;

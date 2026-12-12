@@ -10,7 +10,7 @@
  * fallback when the hall's Wi-Fi is gone. Only the face-detection runtime
  * (large, never changes) is cache-first.
  */
-var BUILD = 1;
+var BUILD = 2;
 var CACHE = 'booth2-v' + BUILD;
 var V = '?v=' + BUILD;
 var SHELL = [
