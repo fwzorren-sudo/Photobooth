@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="es">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
@@ -592,6 +592,11 @@
     width: 40px; height: 40px; font-size: 20px; opacity: .55;
   }
   #settingsBtn:active { opacity: 1; }
+  .build-tag {
+    position: absolute; z-index: 2; pointer-events: none;
+    right: calc(max(14px, env(safe-area-inset-right)) + 50px); bottom: calc(max(14px, env(safe-area-inset-bottom)) + 12px);
+    font-size: 11px; font-weight: 700; letter-spacing: .04em; color: var(--ink-soft); opacity: .6;
+  }
 
   /* The operator's other way in, from any screen: press and hold the corner.
      This element is only the dot that shows the hold registering. The hold
@@ -743,6 +748,7 @@
       <span id="cameraNoticeDetail"></span>
     </div>
     <button class="icon-btn" id="settingsBtn" aria-label="Booth settings">⚙</button>
+    <span class="build-tag" id="buildTag" aria-hidden="true"></span>
     <div class="warnings hidden" id="warnings"></div>
   </section>
 

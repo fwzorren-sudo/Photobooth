@@ -1,6 +1,6 @@
 /* Cache-first service worker: once the booth has loaded, the venue Wi-Fi can
    die and the app keeps working. Bump CACHE when you change any asset. */
-var CACHE = 'quince-booth-v23';
+var CACHE = 'quince-booth-v25';
 var ASSETS = [
   './', './index.html', './booth.js', './share.js', './faces.js', './gif.js', './qrcode.js', './manifest.webmanifest',
   './icon-180.png', './icon-192.png', './icon-512.png', './icon-1024.png',
@@ -42,12 +42,33 @@ self.addEventListener('install', function (event) {
   );
 });
 
+/* Taking over from an older version means an older page may be on screen
+   right now, served from the cache this worker is about to delete. The very
+   first versions of the booth were cache-first: a browser that opened one in
+   September went on showing that September page -- the old crowded single
+   screen -- on every visit, and only a second, deliberate reload ever got it
+   to the current one. Nobody at a party knows to do that. So when an old
+   cache is replaced, every open booth page is reloaded here, once, and comes
+   back through this worker with the current code. A first install has no old
+   cache and reloads nothing. */
 self.addEventListener('activate', function (event) {
   event.waitUntil(
     caches.keys().then(function (keys) {
-      return Promise.all(keys.filter(function (key) { return key !== CACHE; })
-                             .map(function (key) { return caches.delete(key); }));
-    }).then(function () { return self.clients.claim(); })
+      var stale = keys.filter(function (key) { return key !== CACHE; });
+      return Promise.all(stale.map(function (key) { return caches.delete(key); }))
+        .then(function () { return self.clients.claim(); })
+        .then(function () {
+          if (!stale.length) return null;
+          return self.clients.matchAll({ type: 'window' }).then(function (clients) {
+            clients.forEach(function (client) {
+              try {
+                var going = client.navigate(client.url);
+                if (going && going.catch) going.catch(function () {});
+              } catch (e) { /* a browser without navigate(): a manual reload still works */ }
+            });
+          });
+        });
+    })
   );
 });
 

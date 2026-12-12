@@ -36,7 +36,7 @@
     enableShare: true,
     /// The language the booth opens in: 'es' or 'en'. Guests can switch on the
     /// welcome screen; it goes back to this when they finish.
-    lang: 'es',
+    lang: 'en',
     /// Show tonight's photos on the attract screen between guests.
     slideshow: true,
     /// Video guestbook: a short spoken message for the celebrant.
@@ -57,13 +57,13 @@
 
   var STORAGE_KEY = 'booth.config.v1';
   /// Bumped when a saved setting needs a one-time correction on load.
-  var CONFIG_SCHEMA = 2;
+  var CONFIG_SCHEMA = 3;
 
   // ---------------------------------------------------------------- trail
 
   /// What this copy of the booth is. Shown in the settings so "is this iPad
   /// on the fixed version?" has an answer. Bump it with CACHE in sw.js.
-  var BUILD = 23;
+  var BUILD = 25;
 
   /**
    * A short diary of what the booth was doing, kept in localStorage so it
@@ -143,11 +143,18 @@
     try {
       var saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null');
       if (saved) {
+        // One-time corrections for settings saved by an earlier build. Saving
+        // ANY setting stores all of them, so a device carries values nobody
+        // on it ever chose.
+        //  - before schema 2: printing became opt-in.
+        //  - before schema 3: the booth opens in English. The stored 'es' is
+        //    the old default, not a decision; drop it so the link or the new
+        //    default applies. A language picked in the settings from here on
+        //    is saved with the marker and kept.
+        var schema = Number(saved.schema) || 1;
+        if (schema < 3) delete saved.lang;
         Object.assign(config, saved);
-        // Settings saved before printing became opt-in carry `enablePrint:
-        // true` without anyone having chosen it. Drop that once; a choice
-        // made in the settings from here on is saved with the marker and kept.
-        if (saved.schema !== CONFIG_SCHEMA) config.enablePrint = DEFAULTS.enablePrint;
+        if (schema < 2) config.enablePrint = DEFAULTS.enablePrint;
       }
     } catch (e) { /* private browsing or cleared storage: defaults are fine */ }
     config.schema = CONFIG_SCHEMA;
@@ -165,7 +172,7 @@
       config.enableStrip = true;
     }
     if (config.theme !== 'dark') config.theme = 'light';
-    if (config.lang !== 'en') config.lang = 'es';
+    if (config.lang !== 'es') config.lang = 'en';
     return config;
   }
 
@@ -3579,6 +3586,12 @@
   setPhase('attract');
   restoreGallery();
   warmFaces();
+  // Which build this is, small, in the corner of the welcome screen: the
+  // quickest way to tell a current booth from a stale copy of an old one.
+  (function () {
+    var tag = document.getElementById('buildTag');
+    if (tag) tag.textContent = 'v' + BUILD;
+  })();
 
   if ('serviceWorker' in navigator && location.protocol === 'https:') {
     navigator.serviceWorker.register('sw.js').catch(function () {});
