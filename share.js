@@ -105,7 +105,14 @@
       return new Promise(function (resolve, reject) {
         var transaction;
         try { transaction = handle.transaction(STORE, mode); }
-        catch (e) { resolve(null); return; }
+        catch (e) {
+          // The connection is gone (an iPad can drop it while the page is in
+          // the background). Forget it, so the next call opens a new one
+          // instead of failing on this one for the rest of the night.
+          db = null;
+          resolve(null);
+          return;
+        }
         var request = fn(transaction.objectStore(STORE));
         transaction.onabort = function () { reject(transaction.error || new Error('aborted')); };
         transaction.oncomplete = function () { resolve(request ? request.result : null); };
@@ -194,6 +201,21 @@
   /* A connection that stalls must not hold its slot, or its photo, for ever. */
   var UPLOAD_TIMEOUT_MS = 90000;
 
+  /* A message of several megabytes on a hall's uplink needs longer than a
+     photo does. A flat limit cut it off and started it again from nothing,
+     every time. Roughly one extra second per 25 KB. */
+  function uploadTimeout(record) {
+    var size = record && record.blob && record.blob.size ? record.blob.size : 0;
+    return UPLOAD_TIMEOUT_MS + Math.round(size / 25);
+  }
+
+  /* Unsent photos are looked at again this often. The "online" event cannot
+     be relied on: a tablet that stays joined to a hotspot whose internet has
+     dropped never gets one, and photos that had used up their retries sat
+     there until someone reloaded the page. */
+  var SWEEP_MS = 120000;
+
+  var fresh = null;      // the record save() was just given, until its upload starts
   var queue = [];        // codes waiting for a slot, next first
   var active = 0;
   var again = {};        // saved again while it was being sent: send once more
@@ -226,7 +248,12 @@
     inFlight[code] = true;
     clearTimeout(timers[code]);
     announce();
-    get(code).then(function (record) {
+    // The photo just taken is sent from the copy still in hand, not read
+    // back from the database first: one less thing between the guest at the
+    // booth and their QR working.
+    var held = fresh && fresh.code === code ? fresh : null;
+    if (held) fresh = null;
+    (held ? Promise.resolve(held) : get(code)).then(function (record) {
       if (!record || record.uploaded || !configured()) return null;
       return upload(record);
     }).catch(function () { return null; }).then(function () {
@@ -240,7 +267,7 @@
 
   function upload(record) {
     var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    var timer = controller ? setTimeout(function () { controller.abort(); }, UPLOAD_TIMEOUT_MS) : null;
+    var timer = controller ? setTimeout(function () { controller.abort(); }, uploadTimeout(record)) : null;
     var sent = record.rev;
 
     /* What happened is written to the record only if it is still the version
@@ -317,6 +344,7 @@
       lastError: ''
     };
     clearTimeout(timers[code]);
+    fresh = record;
     return put(record).then(function () {
       announce();
       enqueue(code, true);
@@ -324,23 +352,23 @@
     });
   }
 
-  /* Newest first: the people most likely to be standing there with a phone. */
-  function requeueUnsent() {
+  /* Newest first: the people most likely to be standing there with a phone.
+     Nothing is written back here. It used to reset each record's attempt
+     count, and a record read a moment ago could overwrite one a guest had
+     just signed. `sweep` leaves out what the Worker refused outright (a
+     wrong key): sending those again changes nothing until the settings do. */
+  function requeueUnsent(sweep) {
     return all().then(function (records) {
       if (!records) return 0;
-      var waiting = records.filter(function (r) { return !r.uploaded; })
-                           .sort(function (a, b) { return b.createdAt - a.createdAt; });
-      return waiting.reduce(function (chain, r) {
-        return chain.then(function () {
-          clearTimeout(timers[r.code]);
-          if (!r.attempts) return;
-          r.attempts = 0;
-          return put(r);
-        });
-      }, Promise.resolve()).then(function () {
-        waiting.forEach(function (r) { enqueue(r.code); });
-        return waiting.length;
+      var waiting = records.filter(function (r) {
+        if (r.uploaded) return false;
+        return !(sweep && /^HTTP 4/.test(r.lastError || '') && r.lastError !== 'HTTP 429');
+      }).sort(function (a, b) { return b.createdAt - a.createdAt; });
+      waiting.forEach(function (r) {
+        clearTimeout(timers[r.code]);
+        enqueue(r.code);
       });
+      return waiting.length;
     });
   }
 
@@ -397,6 +425,11 @@
 
   if (global.addEventListener) {
     global.addEventListener('online', function () { retryAll(); });
+  }
+  if (global.setInterval) {
+    global.setInterval(function () {
+      if (configured() && !queue.length && !active) requeueUnsent(true);
+    }, SWEEP_MS);
   }
 
   global.BoothShare = {

@@ -63,7 +63,7 @@
 
   /// What this copy of the booth is. Shown in the settings so "is this iPad
   /// on the fixed version?" has an answer. Bump it with CACHE in sw.js.
-  var BUILD = 21;
+  var BUILD = 23;
 
   /**
    * A short diary of what the booth was doing, kept in localStorage so it
@@ -708,10 +708,15 @@
     if (cameraReady && cameraLive()) return Promise.resolve(true);
     if (reopening) return reopening;
     reopening = (async function () {
-      // A track that is only muted is usually an interruption about to end.
+      // A track that is only muted is usually an interruption about to end
+      // (coming back from another app, the iPad waking). Give it a few
+      // seconds: asking for the camera afresh can raise the permission
+      // prompt again, with nobody there to answer it.
       if (cameraReady && stream) {
-        await sleep(1200);
-        if (cameraLive()) return true;
+        for (var waited = 0; waited < 3000; waited += 200) {
+          await sleep(200);
+          if (cameraLive()) return true;
+        }
       }
       trail('camera not delivering pictures: reopening it');
       dropCamera();
@@ -724,7 +729,18 @@
   var SECURE_ORIGIN = window.isSecureContext ||
     location.hostname === 'localhost' || location.hostname === '127.0.0.1';
 
-  async function startCamera() {
+  /// One request for the camera at a time. Two at once -- a reopen still in
+  /// flight when a guest taps a card -- and the loser tore down the winner.
+  var opening = null;
+  function startCamera() {
+    if (cameraReady) return Promise.resolve(true);
+    if (opening) return opening;
+    opening = openTheCamera();
+    opening.then(function () { opening = null; }, function () { opening = null; });
+    return opening;
+  }
+
+  async function openTheCamera() {
     if (cameraReady) return true;
 
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -997,7 +1013,11 @@
   async function captureShot(width) {
     for (var attempt = 1; attempt <= 6; attempt++) {
       var shot = newShot(width);
-      if (!frameIsEmpty(shot.canvas)) return shot;
+      // A camera that has ended keeps showing its last frame, which is not
+      // transparent: count that as no picture too.
+      var track = stream && stream.getVideoTracks()[0];
+      var ended = !track || track.readyState === 'ended';
+      if (!ended && !frameIsEmpty(shot.canvas)) return shot;
       freeShot(shot);
       trail('the camera gave an empty picture (try ' + attempt + '): ' + cameraState());
       if (attempt === 4) {
@@ -1812,7 +1832,7 @@
     watchdog = null;
     if (phase !== 'starting' && phase !== 'shooting') return;
     var seconds = phase === 'starting'
-      ? CAMERA_TIMEOUT_MS / 1000 + 15
+      ? (2 * CAMERA_TIMEOUT_MS + 8000) / 1000 + 12
       : totalShots() * (config.countdownSeconds + 3) + config.videoSeconds + 30;
     watchdog = setTimeout(function () {
       if (state.phase !== phase) return;
@@ -2062,7 +2082,7 @@
         '<circle class="track" cx="70" cy="70" r="64"></circle>' +
         '<circle class="value" cx="70" cy="70" r="64" stroke-dasharray="' + circumference +
         '" stroke-dashoffset="' + (circumference * (1 - progress)) + '"></circle></svg>' +
-        '<div class="big">' + t('¡Muévete!', 'Keep moving!') + '</div></div>', 'dim');
+        '<div class="big">' + t('¡Muévete!', 'Keep moving!') + '</div></div>', 'recording');
 
       var frame = renderFrame(width);
       var ctx = frame.getContext('2d');
@@ -2200,7 +2220,7 @@
         '<circle class="value" cx="70" cy="70" r="64" stroke-dasharray="' + circumference +
         '" stroke-dashoffset="' + (circumference * (elapsed / total)) + '"></circle></svg>' +
         '<div class="big">🔴 ' + remaining + 's</div>' +
-        '<div class="big" style="font-size:.7em">' + t('Toca para terminar', 'Tap to finish') + '</div></div>', 'dim');
+        '<div class="hint">' + t('Toca la foto para terminar', 'Tap the picture to finish') + '</div></div>', 'recording');
       await sleep(120);
     }
 
@@ -2216,6 +2236,7 @@
 
     processingOverlay();
     await sleep(30);
+    if (mine !== turn) return;
 
     var container = mime.split(';')[0];
     var blob = new Blob(chunks, { type: container });
@@ -2283,10 +2304,10 @@
   // ---------------------------------------------------------------- signing
 
   var INKS = ['#0E3549', '#D3A238', '#FFFFFF', '#C2185B'];
-  /// `pen` is the one pointer that is writing, or null. It is cleared whenever
+  /// `pen` maps each touch that is writing to its stroke. It is emptied whenever
   /// the sheet opens or closes, so a stroke cut short -- by the idle reset,
   /// say -- can never leave the next guest unable to write.
-  var signState = { mode: 'band', strokes: [], ink: INKS[0], drawing: null, pen: null };
+  var signState = { mode: 'band', strokes: [], ink: INKS[0], drawing: null, pen: {} };
 
   /**
    * The signature band appended under the photos. A guest signing the whole
@@ -2306,7 +2327,7 @@
     signState.strokes = state.signature.strokes.map(cloneStroke);
     signState.ink = INKS[0];
     signState.drawing = null;
-    signState.pen = null;
+    signState.pen = {};
 
     // Backdrop is the UNSIGNED keepsake; existing ink is redrawn on the
     // overlay, so reopening the sheet never double-draws a stroke.
@@ -2333,7 +2354,7 @@
     signState.mode = mode;
     signState.strokes = [];
     signState.drawing = null;
-    signState.pen = null;
+    signState.pen = {};
     applySignMode();
     noteActivity();
   }
@@ -2345,6 +2366,7 @@
     el.signModeBand.classList.toggle('on', band);
     el.signModeFull.classList.toggle('on', !band);
     el.signScroll.classList.toggle('hidden', band);
+    buildInkSwatches();
     updateSignHint();
     // The stage changes shape, so the backing store has to follow it.
     requestAnimationFrame(syncSignCanvas);
@@ -2375,7 +2397,7 @@
     var wasOpen = !el.signModal.classList.contains('hidden');
     el.signModal.classList.add('hidden');
     signState.drawing = null;
-    signState.pen = null;
+    signState.pen = {};
     if (wasOpen) {
       // The backdrop is a full-size copy of the keepsake and the pen layer
       // is as big as the screen at double density. Neither is needed closed.
@@ -2388,7 +2410,14 @@
 
   function buildInkSwatches() {
     el.signColors.innerHTML = '';
-    INKS.forEach(function (color) {
+    // The line a guest signs on is pale, on the pad and on the keepsake, so
+    // white ink there writes nothing anyone can see. It is only offered for
+    // writing over the photo.
+    var inks = signState.mode === 'band'
+      ? INKS.filter(function (color) { return color !== '#FFFFFF'; })
+      : INKS;
+    if (inks.indexOf(signState.ink) === -1) signState.ink = inks[0];
+    inks.forEach(function (color) {
       var button = document.createElement('button');
       button.className = 'ink' + (color === signState.ink ? ' on' : '');
       button.style.background = color;
@@ -2406,6 +2435,10 @@
     var w, h;
 
     if (signState.mode === 'band') {
+      // "Over the photo" pins the canvas to the keepsake's height. Left in
+      // place, the pad kept that height: writing looked right on screen and
+      // was saved squashed into the top of the band, until a reload.
+      el.signCanvas.style.height = '';
       var stage = el.signStage.getBoundingClientRect();
       w = stage.width; h = stage.height;
     } else {
@@ -2438,34 +2471,69 @@
   }
 
   function bindSigning() {
-    // One finger writes. A second touch -- the heel of the hand resting on the
-    // glass, which is how most people write -- is ignored; it used to add its
-    // points to the same stroke, so the line zig-zagged between palm and finger.
+    /*
+     * Writing with a hand on the glass. `signState.pen` maps each touch that
+     * is drawing to its stroke.
+     *
+     * A resting palm is a touch too. Once a stroke is clearly under way, any
+     * new touch is ignored: it used to add its points to the same stroke, and
+     * the line zig-zagged between palm and finger. While it is still unclear
+     * which touch is the pen -- the palm often lands first, or a moment after
+     * the fingertip -- both are allowed to draw, and whichever turns out to
+     * have gone nowhere is thrown away when it lifts.
+     */
+    var PEN_MOVED = 12;       // px a touch must travel to count as writing
+    function travelled(stroke) {
+      var box = el.signCanvas.getBoundingClientRect(), far = 0;
+      stroke.points.forEach(function (pt) {
+        far = Math.max(far, Math.hypot((pt.x - stroke.points[0].x) * box.width,
+                                       (pt.y - stroke.points[0].y) * box.height));
+      });
+      return far;
+    }
+
     el.signCanvas.addEventListener('pointerdown', function (event) {
       event.preventDefault();
-      if (signState.pen !== null) return;
-      signState.pen = event.pointerId;
+      var others = Object.keys(signState.pen);
+      var writing = others.some(function (id) { return travelled(signState.pen[id]) > PEN_MOVED; });
+      if (writing) return;
       try { el.signCanvas.setPointerCapture(event.pointerId); } catch (e) { /* pointer already gone */ }
-      signState.drawing = { color: signState.ink, width: 0.007, points: [signPoint(event)] };
-      signState.strokes.push(signState.drawing);
+      var stroke = { color: signState.ink, width: 0.007, points: [signPoint(event)] };
+      if (others.length) {
+        stroke.shared = true;
+        others.forEach(function (id) { signState.pen[id].shared = true; });
+      }
+      signState.pen[event.pointerId] = stroke;
+      signState.drawing = stroke;
+      signState.strokes.push(stroke);
       updateSignHint();
       redrawSign();
     });
 
     el.signCanvas.addEventListener('pointermove', function (event) {
-      if (!signState.drawing || event.pointerId !== signState.pen) return;
+      var stroke = signState.pen[event.pointerId];
+      if (!stroke) return;
       event.preventDefault();
-      signState.drawing.points.push(signPoint(event));
+      stroke.points.push(signPoint(event));
       redrawSign();
     });
 
     ['pointerup', 'pointercancel', 'pointerleave'].forEach(function (type) {
       el.signCanvas.addEventListener(type, function (event) {
-        if (event.pointerId !== signState.pen) return;
-        signState.pen = null;
-        signState.drawing = null;
+        var stroke = signState.pen[event.pointerId];
+        if (!stroke) return;
+        delete signState.pen[event.pointerId];
+        if (signState.drawing === stroke) signState.drawing = null;
+        // Shared the glass with another touch and never went anywhere: a palm.
+        if (stroke.shared && travelled(stroke) <= PEN_MOVED) {
+          var at = signState.strokes.indexOf(stroke);
+          if (at !== -1) signState.strokes.splice(at, 1);
+          redrawSign();
+          updateSignHint();
+        }
       });
     });
+
     el.signModeBand.addEventListener('click', function () { setSignMode('band'); });
     el.signModeFull.addEventListener('click', function () { setSignMode('full'); });
     el.signUp.addEventListener('click', function () { scrollSign(-1); });
@@ -2791,7 +2859,9 @@
 
   async function redoShot(index) {
     if (state.phase !== 'review' || !state.shots[index]) return;
-    var mine = turn;
+    // A new turn of its own: a crown or signature still being built into the
+    // keepsake must not put the result screen back up mid-countdown.
+    var mine = ++turn;
 
     state.cancelled = false;
     state.redoIndex = index;
@@ -2810,11 +2880,13 @@
 
     try {
       if (!(await runCountdown(Math.max(2, config.countdownSeconds - 1)))) {
+        if (mine !== turn) return;
         state.redoIndex = -1;
         showOverlay('');
         setPhase('review');
         return;
       }
+      if (mine !== turn) return;
 
       showOverlay('', 'flash');
       shutter();
